@@ -1,0 +1,70 @@
+name: Bot
+# Aprobación por Telegram y publicación en YouTube. Todo el contenido vive en un repo privado; acá solo está el reloj.
+# 1) Un commit que cambie pedidos/enviar.json manda lo nuevo y escucha 25 minutos. 2) Cada 15 minutos lee respuestas y publica lo aprobado.
+on:
+  push:
+    branches: [main]
+    paths: ["pedidos/enviar.json"]
+  schedule:
+    - cron: "4,19,34,49 * * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency: {group: bot, cancel-in-progress: false}
+jobs:
+  bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+      YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+      YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+      YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+      GH_TOKEN: ${{ secrets.PRIVADO_TOKEN }}
+      REPO_PRIVADO: tommycass/hidden-section
+      GUARDAR_RAMA: aprobaciones
+    steps:
+      - name: Sin secretos no hay nada que hacer
+        id: s
+        run: echo "ok=$([ -n "$TELEGRAM_TOKEN" ] && [ -n "$GH_TOKEN" ] && echo si || echo no)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        if: steps.s.outputs.ok == 'si'
+        with:
+          repository: tommycass/hidden-section
+          token: ${{ secrets.PRIVADO_TOKEN }}
+          path: main
+      - uses: actions/checkout@v4
+        if: steps.s.outputs.ok == 'si'
+        with:
+          repository: tommycass/hidden-section
+          token: ${{ secrets.PRIVADO_TOKEN }}
+          ref: aprobaciones
+          path: aprob
+      - name: Escuchar y publicar
+        if: steps.s.outputs.ok == 'si'
+        working-directory: main
+        run: |
+          python3 -m venv /tmp/v && . /tmp/v/bin/activate && pip install -q requests
+          P=../aprob/publicacion; fin=$(date +%s); falla=0; listo=""
+          [ "${{ github.event_name }}" != "schedule" ] && fin=$((fin + 1500))
+          while :; do
+            cod=0; python -m estudio.aprobacion revisar $P > /tmp/rev.txt 2>&1 || cod=$?
+            r=$(tail -1 /tmp/rev.txt); echo "$(date -u +%H:%M:%S) código $cod"
+            # el detalle va al repo privado: este registro es público
+            if [ $cod -ne 0 ]; then falla=$cod; { date -u; cat /tmp/rev.txt; } | tail -40 >> $P/escucha.log; else falla=0; fi
+            bash estudio/guardar_rama.sh ../aprob aprobaciones "Aprobación: estado" || falla=1
+            [ $cod -eq 3 ] && { echo "Telegram rechaza el token: hay que cargar otro en TELEGRAM_TOKEN"; exit 1; }
+            if [ -n "$YT_REFRESH_TOKEN" ] && [ -z "$listo" ] && [ "$(python -m estudio.publicar hay $P)" = si ]; then
+              pip install -q -r requirements.txt
+              python -m estudio.publicar $P; listo=1        # una vez por corrida: si algo falla, sigue la próxima
+              bash estudio/guardar_rama.sh ../aprob aprobaciones "Publicación" || falla=1
+            fi
+            [ "$r" = sin_pendientes ] && break
+            [ $(date +%s) -ge $fin ] && break
+            sleep 20
+          done
+          exit $falla
+      - name: Guardar estado
+        if: always() && steps.s.outputs.ok == 'si'
+        run: |
+          bash main/estudio/guardar_rama.sh aprob aprobaciones "Aprobación: estado"

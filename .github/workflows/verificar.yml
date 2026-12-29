@@ -1,0 +1,35 @@
+name: Verificar conexiones
+# A mano desde Actions, o con un commit que cambie pedidos/verificar.json. El detalle queda en gestion/conexiones.md del repo privado.
+on:
+  push:
+    branches: [main]
+    paths: ["pedidos/verificar.json"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verificar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+      YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+      YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+      TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+      PRIVADO_TOKEN: ${{ secrets.PRIVADO_TOKEN }}
+    steps:
+      - name: Qué secretos están cargados
+        run: |
+          falta=""; for k in PRIVADO_TOKEN TELEGRAM_TOKEN YT_CLIENT_ID YT_CLIENT_SECRET YT_REFRESH_TOKEN; do [ -n "${!k}" ] && echo "$k: cargado" || { echo "$k: FALTA"; falta=1; }; done
+          [ -n "$PRIVADO_TOKEN" ] || { echo "::error::Falta PRIVADO_TOKEN: sin él no se puede probar lo demás"; exit 1; }
+      - uses: actions/checkout@v4
+        with:
+          repository: tommycass/hidden-section
+          token: ${{ secrets.PRIVADO_TOKEN }}
+      - run: |
+          python3 -m venv /tmp/v && . /tmp/v/bin/activate && pip install -q -r requirements.txt
+          cod=0; python -m estudio.verificar gestion/conexiones.md || cod=1
+          git config user.name claude; git config user.email noreply@anthropic.com
+          git add gestion/conexiones.md; git commit -qm "Prueba de conexiones" || true
+          git push -q || (git pull -q --rebase && git push -q)
+          exit $cod
