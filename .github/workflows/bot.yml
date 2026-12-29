@@ -1,6 +1,7 @@
 name: Bot
 # Aprobación por Telegram y publicación en YouTube. Todo el contenido vive en un repo privado; acá solo está el reloj.
-# 1) Un commit que cambie pedidos/enviar.json manda lo nuevo y escucha 25 minutos. 2) Cada 15 minutos lee respuestas y publica lo aprobado.
+# 1) Un commit que cambie pedidos/enviar.json manda lo nuevo y, mientras haya algo por aprobar, escucha sin parar: a las 5 horas se vuelve a
+# lanzar sola. 2) El reloj de GitHub es solo un respaldo: en repos como este se atrasa horas. Si no hay nada pendiente, termina enseguida.
 on:
   push:
     branches: [main]
@@ -10,11 +11,12 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: write          # para volver a lanzarse sola
 concurrency: {group: bot, cancel-in-progress: false}
 jobs:
   bot:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 350
     env:
       TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
       YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
@@ -41,26 +43,30 @@ jobs:
           ref: aprobaciones
           path: aprob
       - name: Escuchar y publicar
+        id: e
         if: steps.s.outputs.ok == 'si'
         working-directory: main
         run: |
           python3 -m venv /tmp/v && . /tmp/v/bin/activate && pip install -q requests
-          P=../aprob/publicacion; fin=$(date +%s); falla=0; listo=""
-          [ "${{ github.event_name }}" != "schedule" ] && fin=$((fin + 1500))
+          P=../aprob/publicacion; fin=$(( $(date +%s) + 18000 )); falla=0; seguidas=0; ultimo=0; previos=""
           while :; do
+            git pull -q origin main 2>/dev/null || true                                   # código nuevo sin reiniciar
+            (cd ../aprob && git pull -q --rebase origin aprobaciones 2>/dev/null) || true # videos nuevos para mandar
             cod=0; python -m estudio.aprobacion revisar $P > /tmp/rev.txt 2>&1 || cod=$?
             r=$(tail -1 /tmp/rev.txt); echo "$(date -u +%H:%M:%S) código $cod"
             # el detalle va al repo privado: este registro es público
-            if [ $cod -ne 0 ]; then falla=$cod; { date -u; cat /tmp/rev.txt; } | tail -40 >> $P/escucha.log; else falla=0; fi
+            if [ $cod -ne 0 ]; then falla=$cod; { date -u; cat /tmp/rev.txt; } | tail -40 >> $P/escucha.log; seguidas=$((seguidas + 1)); else falla=0; seguidas=0; fi
             bash estudio/guardar_rama.sh ../aprob aprobaciones "Aprobación: estado" || falla=1
             [ $cod -eq 3 ] && { echo "Telegram rechaza el token: hay que cargar otro en TELEGRAM_TOKEN"; exit 1; }
-            if [ -n "$YT_REFRESH_TOKEN" ] && [ -z "$listo" ] && [ "$(python -m estudio.publicar hay $P)" = si ]; then
+            [ $seguidas -ge 45 ] && { echo "15 minutos sin conexión"; exit 1; }
+            aprobados=$(grep -l '"estado": "aprobado"' $P/*/estado.json 2>/dev/null | tr '\n' ' ' || true)      # otra aprobación se publica sin esperar
+            if [ -n "$YT_REFRESH_TOKEN" ] && { [ "$aprobados" != "$previos" ] || [ $(( $(date +%s) - ultimo )) -gt 3600 ]; } && [ "$(python -m estudio.publicar hay $P)" = si ]; then
               pip install -q -r requirements.txt
-              python -m estudio.publicar $P; listo=1        # una vez por corrida: si algo falla, sigue la próxima
+              ultimo=$(date +%s); python -m estudio.publicar $P || falla=1; previos="$aprobados"        # si algo falla, se reintenta a la hora
               bash estudio/guardar_rama.sh ../aprob aprobaciones "Publicación" || falla=1
             fi
             [ "$r" = sin_pendientes ] && break
-            [ $(date +%s) -ge $fin ] && break
+            [ $(date +%s) -ge $fin ] && { echo "seguir=si" >> "$GITHUB_OUTPUT"; break; }
             sleep 20
           done
           exit $falla
@@ -68,3 +74,7 @@ jobs:
         if: always() && steps.s.outputs.ok == 'si'
         run: |
           bash main/estudio/guardar_rama.sh aprob aprobaciones "Aprobación: estado"
+      - name: Seguir escuchando
+        if: always() && steps.e.outputs.seguir == 'si'
+        env: {GH_TOKEN: "${{ github.token }}"}
+        run: for i in 1 2 3 4 5; do gh workflow run bot.yml -R ${{ github.repository }} && break; sleep $((i * 10)); done
